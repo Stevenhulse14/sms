@@ -1,0 +1,232 @@
+/**
+ * Prisma Schema - Database Model Definition
+ * 
+ * Defines the database structure for the SMS Campaign API.
+ * Prisma generates TypeScript types and database client from this schema.
+ * 
+ * Database: SQLite (for MVP simplicity)
+ * Production recommendation: PostgreSQL for better concurrency and features
+ */
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/**
+ * Campaign Model
+ * 
+ * Represents an SMS campaign with a message template.
+ * The template can include placeholders like {first_name} for personalization.
+ * 
+ * Relationships:
+ * - Has many Contacts (one-to-many)
+ * - Has many Deliveries (one-to-many)
+ * 
+ * Indexes:
+ * - createdAt: For efficient sorting by date
+ */
+model Campaign {
+  id              String     @id @default(cuid()) // cuid() generates URL-safe unique IDs
+  name            String     // Campaign name (e.g., "Spring Sale 2024")
+  messageTemplate String     // SMS message with optional {first_name} placeholder
+  createdAt       DateTime   @default(now()) // Automatically set on creation
+  updatedAt       DateTime   @updatedAt // Automatically updated on any change
+
+  // Relationships
+  contacts        Contact[]  // All contacts in this campaign
+  deliveries      Delivery[] // All delivery records for this campaign
+  sendBatches     SendBatch[] // All send batches for this campaign
+  jobs            Job[]       // All async jobs for this campaign
+
+  @@index([createdAt]) // Index for efficient date-based queries
+}
+
+/**
+ * Contact Model
+ * 
+ * Represents a contact (recipient) in a campaign.
+ * Stores phone number in E.164 format for consistency.
+ * 
+ * Business Rule: One phone number can only be added once per campaign
+ * (enforced by unique constraint on campaignId + phoneE164)
+ * 
+ * Opt-Out Support:
+ * - isOptedOut: Boolean flag to indicate if contact has opted out
+ * - Opted-out contacts are skipped during campaign sends
+ * - Required for legal compliance (TCPA, GDPR, etc.)
+ * 
+ * Relationships:
+ * - Belongs to one Campaign
+ * - Has many Deliveries (one contact can receive multiple sends if campaign is re-sent)
+ * 
+ * Cascade Deletion: If campaign is deleted, all contacts are deleted
+ */
+model Contact {
+  id         String   @id @default(cuid())
+  campaignId String   // Foreign key to Campaign
+  firstName  String?  // Optional for personalization
+  phoneE164  String   // Phone in E.164 format (+15551234567)
+  isOptedOut Boolean  @default(false) // Opt-out flag for compliance
+  createdAt  DateTime @default(now())
+  optedOutAt DateTime? // Timestamp when contact opted out
+
+  // Relationships
+  campaign   Campaign   @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  deliveries Delivery[]
+
+  // Unique constraint: one phone per campaign
+  // Allows same phone in different campaigns but prevents duplicates within one campaign
+  @@unique([campaignId, phoneE164])
+  
+  // Indexes for efficient queries
+  @@index([campaignId])
+  @@index([isOptedOut]) // For filtering opted-out contacts
+}
+
+/**
+ * Delivery Status Enum
+ * 
+ * Represents the outcome of an SMS delivery attempt.
+ * 
+ * SENT - Message successfully delivered to carrier
+ * FAILED - Delivery failed (network error, invalid number, etc.)
+ * 
+ * Future enhancements could include:
+ * - PENDING - Queued for delivery
+ * - DELIVERED - Confirmed received by recipient device (requires DLR)
+ * - UNDELIVERED - Failed after multiple retries
+ */
+enum DeliveryStatus {
+  SENT
+  FAILED
+}
+
+/**
+ * Delivery Model
+ * 
+ * Tracks individual SMS delivery attempts.
+ * Creates an audit trail of all sends with rendered messages and outcomes.
+ * 
+ * Key fields:
+ * - renderedMessage: The actual message sent (with personalization applied)
+ * - status: Success or failure
+ * - errorMessage: Failure reason (null if successful)
+ * 
+ * Relationships:
+ * - Belongs to one Campaign
+ * - Belongs to one Contact
+ * - Belongs to one SendBatch (optional, for idempotency tracking)
+ * 
+ * Cascade Deletion: If campaign or contact is deleted, deliveries are deleted
+ * 
+ * Indexes:
+ * - (campaignId, status): For calculating campaign statistics
+ * - (campaignId, createdAt): For chronological delivery lists
+ */
+model Delivery {
+  id              String         @id @default(cuid())
+  campaignId      String         // Foreign key to Campaign
+  contactId       String         // Foreign key to Contact
+  sendBatchId     String?        // Foreign key to SendBatch (for idempotency)
+  status          DeliveryStatus // SENT or FAILED
+  renderedMessage String         // Actual message sent (personalized)
+  errorMessage    String?        // Error details if FAILED, null if SENT
+  encoding        String?        // GSM-7 or UNICODE (for segmentation)
+  segmentCount    Int?           // Number of SMS segments required
+  charactersUsed  Int?           // Character count (accounting for extended GSM-7)
+  createdAt       DateTime       @default(now())
+
+  // Relationships
+  campaign        Campaign       @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contact         Contact        @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  sendBatch       SendBatch?     @relation(fields: [sendBatchId], references: [id], onDelete: Cascade)
+
+  // Composite indexes for efficient queries
+  @@index([campaignId, status]) // For stats endpoint (count by status)
+  @@index([campaignId, createdAt]) // For chronological delivery lists
+}
+
+/**
+ * Job Model
+ * 
+ * Tracks async job processing for campaign sends.
+ * Allows non-blocking campaign sends with status tracking.
+ * 
+ * Job States:
+ * - PENDING: Job created, waiting to be processed
+ * - PROCESSING: Currently being processed
+ * - COMPLETED: Successfully completed
+ * - FAILED: Processing failed
+ * 
+ * Relationships:
+ * - Belongs to one Campaign
+ * - Optional idempotency key for deduplication
+ */
+model Job {
+  id              String   @id @default(cuid())
+  campaignId      String   // Foreign key to Campaign
+  idempotencyKey  String?  // Optional idempotency key
+  status          String   // PENDING, PROCESSING, COMPLETED, FAILED
+  result          String?  // JSON string of job result (when completed)
+  errorMessage    String?  // Error message if failed
+  progress        Int      @default(0) // Progress percentage (0-100)
+  totalContacts   Int      @default(0) // Total contacts to process
+  processedContacts Int    @default(0) // Contacts processed so far
+  createdAt       DateTime @default(now())
+  startedAt       DateTime? // When processing started
+  completedAt     DateTime? // When processing completed
+
+  // Relationships
+  campaign        Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId])
+  @@index([status])
+  @@index([idempotencyKey])
+  @@index([createdAt])
+}
+
+/**
+ * SendBatch Model
+ * 
+ * Tracks campaign send attempts for idempotency.
+ * Prevents duplicate sends when the same idempotency key is used.
+ * 
+ * Key fields:
+ * - idempotencyKey: Unique key provided by client (UUID recommended)
+ * - result: Cached JSON result of the send operation
+ * - status: COMPLETED or FAILED
+ * 
+ * Relationships:
+ * - Belongs to one Campaign
+ * - Has many Deliveries (all deliveries from this batch)
+ * 
+ * Unique Constraint: One idempotency key per campaign
+ * This ensures that retrying with the same key returns the same result.
+ */
+model SendBatch {
+  id              String   @id @default(cuid())
+  campaignId      String   // Foreign key to Campaign
+  idempotencyKey  String   // Unique key from client (Idempotency-Key header)
+  status          String   // COMPLETED or FAILED
+  result          String   // JSON string of send result (cached)
+  total           Int      // Total contacts in batch
+  sent            Int      // Successfully sent count
+  failed          Int      // Failed count
+  createdAt       DateTime @default(now())
+
+  // Relationships
+  campaign        Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  deliveries      Delivery[] // All deliveries from this batch
+
+  // Unique constraint: one idempotency key per campaign
+  // This prevents duplicate sends with the same key
+  @@unique([campaignId, idempotencyKey])
+  
+  // Index for efficient lookups
+  @@index([campaignId, idempotencyKey])
+}
